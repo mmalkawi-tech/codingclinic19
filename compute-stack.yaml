@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Moath Malkawi - Compute Stack: EC2 instances with environment conditions'
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, prod]
+    Description: Deployment environment
+
+  InstanceType:
+    Type: String
+    Description: EC2 instance type (t2.micro for dev, t3.medium for prod)
+    AllowedValues:
+      - t2.micro
+      - t2.small
+      - t3.medium
+      - t3.large
+
+  PublicSubnet1Id:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public Subnet 1 (AZ1) from network stack
+
+  PublicSubnet2Id:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public Subnet 2 (AZ2) from network stack — used for prod instance 2
+
+  WebServerSGId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Web server security group from security stack
+
+  # Resolves to the latest Amazon Linux 2023 AMI at deploy time
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+  Owner:
+    Type: String
+    Default: Moath-Malkawi
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # Always created — dev gets one instance, prod gets this plus a second
+  WebServer1:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref AmiId
+      SubnetId: !Ref PublicSubnet1Id
+      SecurityGroupIds:
+        - !Ref WebServerSGId
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          yum install -y httpd
+          systemctl start httpd
+          systemctl enable httpd
+          echo "<h1>Moath Malkawi - ${Environment} Web Server 1</h1>" > /var/www/html/index.html
+      Tags:
+        - Key: Name
+          Value: !Sub moath-malkawi-${Environment}-web-server-1
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Prod only — second instance in AZ2 for high availability
+  WebServer2:
+    Type: AWS::EC2::Instance
+    Condition: IsProd
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref AmiId
+      SubnetId: !Ref PublicSubnet2Id
+      SecurityGroupIds:
+        - !Ref WebServerSGId
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          yum install -y httpd
+          systemctl start httpd
+          systemctl enable httpd
+          echo "<h1>Moath Malkawi - ${Environment} Web Server 2</h1>" > /var/www/html/index.html
+      Tags:
+        - Key: Name
+          Value: !Sub moath-malkawi-${Environment}-web-server-2
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Used as a rollback trigger in the parent stack deployment
+  HighCPUAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub moath-malkawi-${Environment}-high-cpu
+      AlarmDescription: Triggers rollback if CPU spikes above 90% after deploy
+      MetricName: CPUUtilization
+      Namespace: AWS/EC2
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 90
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref WebServer1
+      TreatMissingData: notBreaching
+      Tags:
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Environment
+          Value: !Ref Environment
+
+Outputs:
+  WebServer1Id:
+    Description: Web Server 1 Instance ID
+    Value: !Ref WebServer1
+
+  WebServer1PublicIP:
+    Description: Web Server 1 Public IP address
+    Value: !GetAtt WebServer1.PublicIp
+
+  WebServer2Id:
+    Condition: IsProd
+    Description: Web Server 2 Instance ID (prod only)
+    Value: !Ref WebServer2
+
+  WebServer2PublicIP:
+    Condition: IsProd
+    Description: Web Server 2 Public IP address (prod only)
+    Value: !GetAtt WebServer2.PublicIp
+
+  HighCPUAlarmArn:
+    Description: ARN of the CPU alarm (use as rollback trigger)
+    Value: !GetAtt HighCPUAlarm.Arn

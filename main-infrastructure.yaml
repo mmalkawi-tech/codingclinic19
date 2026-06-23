@@ -1,0 +1,129 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Moath Malkawi - Main Infrastructure Stack.
+  Orchestrates nested stacks: Network → Security → Compute.
+  Supports dev (t2.micro, 1 instance) and prod (t3.medium, 2 instances).
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, prod]
+    Default: dev
+    Description: Deployment environment — controls instance type and instance count
+
+  TemplatesBucketName:
+    Type: String
+    Description: >
+      Name of the S3 bucket where nested stack templates are stored.
+      Upload all YAML files there before deploying this parent stack.
+
+  Owner:
+    Type: String
+    Default: Moath-Malkawi
+    Description: Owner tag applied to all nested stack resources
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+# Maps environment name to the appropriate EC2 instance type
+Mappings:
+  InstanceTypeMap:
+    dev:
+      InstanceType: t2.micro
+    prod:
+      InstanceType: t3.medium
+
+Resources:
+
+  # Step 1 — Network: VPC, subnets, IGW, route tables
+  NetworkStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub https://${TemplatesBucketName}.s3.${AWS::URLSuffix}/network-stack.yaml
+      Parameters:
+        Environment: !Ref Environment
+        Owner: !Ref Owner
+      Tags:
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Environment
+          Value: !Ref Environment
+      TimeoutInMinutes: 15
+
+  # Step 2 — Security: SGs and NACLs — receives VpcId from network stack output
+  SecurityStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn: NetworkStack
+    Properties:
+      TemplateURL: !Sub https://${TemplatesBucketName}.s3.${AWS::URLSuffix}/security-stack.yaml
+      Parameters:
+        Environment: !Ref Environment
+        VpcId: !GetAtt NetworkStack.Outputs.VpcId
+        Owner: !Ref Owner
+      Tags:
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Environment
+          Value: !Ref Environment
+      TimeoutInMinutes: 10
+
+  # Step 3 — Compute: EC2 instances — receives subnet IDs and SG from previous stacks
+  ComputeStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn:
+      - NetworkStack
+      - SecurityStack
+    Properties:
+      TemplateURL: !Sub https://${TemplatesBucketName}.s3.${AWS::URLSuffix}/compute-stack.yaml
+      Parameters:
+        Environment: !Ref Environment
+        InstanceType: !FindInMap [InstanceTypeMap, !Ref Environment, InstanceType]
+        PublicSubnet1Id: !GetAtt NetworkStack.Outputs.PublicSubnet1Id
+        PublicSubnet2Id: !GetAtt NetworkStack.Outputs.PublicSubnet2Id
+        WebServerSGId: !GetAtt SecurityStack.Outputs.WebServerSGId
+        Owner: !Ref Owner
+      Tags:
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Environment
+          Value: !Ref Environment
+      TimeoutInMinutes: 20
+
+Outputs:
+  Environment:
+    Description: Deployed environment
+    Value: !Ref Environment
+
+  InstanceType:
+    Description: EC2 instance type used
+    Value: !FindInMap [InstanceTypeMap, !Ref Environment, InstanceType]
+
+  VpcId:
+    Description: VPC ID
+    Value: !GetAtt NetworkStack.Outputs.VpcId
+
+  WebServerSGId:
+    Description: Web Server Security Group ID
+    Value: !GetAtt SecurityStack.Outputs.WebServerSGId
+
+  WebServer1Id:
+    Description: Web Server 1 Instance ID
+    Value: !GetAtt ComputeStack.Outputs.WebServer1Id
+
+  WebServer1PublicIP:
+    Description: Web Server 1 Public IP — visit http://<ip> to verify
+    Value: !GetAtt ComputeStack.Outputs.WebServer1PublicIP
+
+  WebServer2Id:
+    Condition: IsProd
+    Description: Web Server 2 Instance ID (prod only)
+    Value: !GetAtt ComputeStack.Outputs.WebServer2Id
+
+  WebServer2PublicIP:
+    Condition: IsProd
+    Description: Web Server 2 Public IP (prod only)
+    Value: !GetAtt ComputeStack.Outputs.WebServer2PublicIP
+
+  HighCPUAlarmArn:
+    Description: CPU alarm ARN used as rollback trigger
+    Value: !GetAtt ComputeStack.Outputs.HighCPUAlarmArn
